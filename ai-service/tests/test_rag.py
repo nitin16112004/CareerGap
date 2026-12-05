@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from app.rag import (
     EmbeddingResponse,
     ProviderConfigurationError,
+    ProviderResponseError,
     RagDocument,
     RoadmapGenerationRequest,
     RoadmapPlan,
@@ -109,6 +110,66 @@ def test_openai_compatible_embedding_request(monkeypatch: pytest.MonkeyPatch) ->
     result = create_embedding(text)
     assert result.embedding == [0.5] * 1536
     assert result.model == "provider-embedding"
+
+
+@pytest.mark.parametrize(("body", "status", "reason", "family"), [
+    ({"error": {
+        "status": "INVALID_ARGUMENT",
+        "message": "API key not valid. private-response-content",
+        "details": [{
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": "API_KEY_INVALID",
+            "metadata": {"credential": "private-response-content"},
+        }],
+    }}, "INVALID_ARGUMENT", "API_KEY_INVALID", "invalid_key"),
+    ({"error": {
+        "status": "FAILED_PRECONDITION",
+        "message": "User location is not supported for the API use. private-response-content",
+    }}, "FAILED_PRECONDITION", "unknown", "region_unsupported"),
+    ({"error": {
+        "message": "Please enable billing. private-response-content",
+    }}, "unknown", "unknown", "billing"),
+    ({"error": {
+        "message": "The input exceeds the maximum number of tokens allowed. private-response-content",
+    }}, "unknown", "unknown", "input_limit"),
+    ({"error": {
+        "status": "private-response-content",
+        "message": "private-response-content",
+        "details": [None, {"reason": "API_KEY_INVALID"}, {
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": "private-response-content",
+        }],
+    }}, "unknown", "unknown", "unknown"),
+    ("Malformed provider JSON: private-response-content", "unknown", "unknown", "unknown"),
+])
+def test_embedding_error_logs_only_safe_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    body: dict[str, object] | str,
+    status: str,
+    reason: str,
+    family: str,
+) -> None:
+    monkeypatch.setenv("EMBEDDING_BASE_URL", "https://generativelanguage.googleapis.com/v1beta")
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key-must-not-be-logged")
+    monkeypatch.setenv("EMBEDDING_MODEL", "gemini-embedding-001")
+
+    def reject(_: httpx.Request) -> httpx.Response:
+        if isinstance(body, str):
+            return httpx.Response(400, text=body)
+        return httpx.Response(400, json=body)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(reject))
+    monkeypatch.setattr("app.rag.httpx.Client", lambda **_: mock_client)
+
+    input_text = "Private query input"
+    with pytest.raises(ProviderResponseError, match=r"^Embedding provider returned HTTP 400$"):
+        create_embedding(input_text)
+
+    assert caplog.messages == [
+        f"Embedding provider request failed provider=gemini http_status=400 input_chars={len(input_text)} "
+        f"provider_status={status} provider_reason={reason} message_family={family}"
+    ]
 
 
 def test_roadmap_generation_fails_closed_without_llm_key(monkeypatch: pytest.MonkeyPatch) -> None:

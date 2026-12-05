@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from typing import Any
 from urllib.parse import quote
@@ -12,6 +13,24 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 DEFAULT_OPENAI_COMPATIBLE_BASE_URL = "https://api.openai.com/v1"
 GEMINI_DEVELOPER_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 EXPECTED_EMBEDDING_DIMENSION = int(os.getenv("RAG_EMBEDDING_DIMENSION", "1536"))
+logger = logging.getLogger(__name__)
+
+GEMINI_ERROR_STATUSES = frozenset({
+    "INVALID_ARGUMENT", "FAILED_PRECONDITION", "UNAUTHENTICATED", "PERMISSION_DENIED",
+    "NOT_FOUND", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED", "INTERNAL", "UNAVAILABLE",
+})
+GEMINI_ERROR_REASONS = frozenset({
+    "API_KEY_INVALID", "API_KEY_EXPIRED", "API_KEY_SERVICE_BLOCKED", "API_KEY_IP_ADDRESS_BLOCKED",
+    "API_KEY_HTTP_REFERRER_BLOCKED", "CREDENTIALS_MISSING", "SERVICE_DISABLED",
+    "CONSUMER_INVALID", "BILLING_DISABLED", "BILLING_NOT_ACTIVE", "RATE_LIMIT_EXCEEDED",
+    "QUOTA_EXCEEDED", "LOCATION_POLICY_VIOLATED",
+})
+GEMINI_ERROR_MESSAGE_FAMILIES = {
+    "region_unsupported": ("user location is not supported", "your region is not supported"),
+    "invalid_key": ("api key not valid", "invalid api key", "api key is invalid", "api key has expired", "api key was reported as leaked"),
+    "billing": ("failed precondition: billing", "billing is not enabled", "enable billing", "billing account is disabled", "insufficient credits"),
+    "input_limit": ("maximum number of tokens allowed", "input text is too long", "input is too long", "input token limit", "maximum sequence length"),
+}
 
 
 class ProviderConfigurationError(RuntimeError):
@@ -125,6 +144,39 @@ def _provider_timeout() -> float:
         return 45.0
 
 
+def _gemini_error_summary(response: httpx.Response) -> tuple[str, str, str]:
+    # Provider errors can echo inputs and credentials. Return only fixed labels.
+    try:
+        payload = response.json()
+    except (ValueError, RecursionError):
+        return "unknown", "unknown", "unknown"
+
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return "unknown", "unknown", "unknown"
+
+    status = error.get("status")
+    provider_status = status if isinstance(status, str) and status in GEMINI_ERROR_STATUSES else "unknown"
+    provider_reason = "unknown"
+    details = error.get("details")
+    if isinstance(details, list):
+        for detail in details:
+            if not isinstance(detail, dict) or detail.get("@type") != "type.googleapis.com/google.rpc.ErrorInfo":
+                continue
+            reason = detail.get("reason")
+            if isinstance(reason, str) and reason in GEMINI_ERROR_REASONS:
+                provider_reason = reason
+                break
+
+    message = error.get("message")
+    normalized = message.lower() if isinstance(message, str) else ""
+    message_family = next((
+        family for family, phrases in GEMINI_ERROR_MESSAGE_FAMILIES.items()
+        if any(phrase in normalized for phrase in phrases)
+    ), "unknown")
+    return provider_status, provider_reason, message_family
+
+
 def create_embedding(text: str) -> EmbeddingResponse:
     api_key = _required_env("EMBEDDING_API_KEY")
     model = _required_env("EMBEDDING_MODEL")
@@ -148,6 +200,19 @@ def create_embedding(text: str) -> EmbeddingResponse:
         response = client.post(endpoint, headers=headers, json=request_body)
 
     if response.status_code >= 400:
+        provider_status, provider_reason, message_family = (
+            _gemini_error_summary(response) if is_gemini else ("unknown", "unknown", "unknown")
+        )
+        logger.warning(
+            "Embedding provider request failed provider=%s http_status=%d input_chars=%d "
+            "provider_status=%s provider_reason=%s message_family=%s",
+            "gemini" if is_gemini else "openai-compatible",
+            response.status_code,
+            len(text),
+            provider_status,
+            provider_reason,
+            message_family,
+        )
         raise ProviderResponseError(f"Embedding provider returned HTTP {response.status_code}")
 
     try:
