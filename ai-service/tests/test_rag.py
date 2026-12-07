@@ -112,10 +112,8 @@ def test_openai_compatible_embedding_request(monkeypatch: pytest.MonkeyPatch) ->
     assert result.model == "provider-embedding"
 
 
-def test_native_gemini_roadmap_preserves_structured_validation(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/")
-    monkeypatch.setenv("LLM_API_KEY", "gemini-test-key")
-    monkeypatch.setenv("LLM_MODEL", "models/gemini-3.5-flash-lite")
+@pytest.fixture
+def sample_roadmap() -> tuple[RoadmapGenerationRequest, dict[str, object]]:
     request = RoadmapGenerationRequest(
         target_role="Frontend Developer",
         missing_skills=["TypeScript"],
@@ -130,6 +128,17 @@ def test_native_gemini_roadmap_preserves_structured_validation(monkeypatch: pyte
                        "resource_document_ids": ["fixture"]}],
         }],
     }
+    return request, roadmap
+
+
+def test_native_gemini_roadmap_preserves_structured_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    sample_roadmap: tuple[RoadmapGenerationRequest, dict[str, object]],
+) -> None:
+    monkeypatch.setenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/")
+    monkeypatch.setenv("LLM_API_KEY", "gemini-test-key")
+    monkeypatch.setenv("LLM_MODEL", "models/gemini-3.5-flash-lite")
+    request, roadmap = sample_roadmap
 
     def generate(http_request: httpx.Request) -> httpx.Response:
         assert http_request.url.path == "/v1beta/models/gemini-3.5-flash-lite:generateContent"
@@ -152,6 +161,54 @@ def test_native_gemini_roadmap_preserves_structured_validation(monkeypatch: pyte
     result = generate_roadmap(request)
     assert result.model == "gemini-native"
     assert result.roadmap.weeks[0].tasks[0].resource_document_ids == ["fixture"]
+
+
+@pytest.mark.parametrize(("statuses", "fallback", "models"), [
+    ((503, 200), "gemini-3.5-flash-lite", ("gemini-3.1-flash-lite", "gemini-3.1-flash-lite")),
+    ((503, 503, 200), "gemini-3.5-flash-lite", ("gemini-3.1-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite")),
+    ((503, 503, 503), None, ("gemini-3.1-flash-lite", "gemini-3.1-flash-lite", "gemini-3.1-flash-lite")),
+    ((503, 503, 503), "gemini-3.5-flash-lite", ("gemini-3.1-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite")),
+    ((400,), "gemini-3.5-flash-lite", ("gemini-3.1-flash-lite",)),
+])
+def test_native_gemini_roadmap_retries_503_only(
+    monkeypatch: pytest.MonkeyPatch,
+    sample_roadmap: tuple[RoadmapGenerationRequest, dict[str, object]],
+    statuses: tuple[int, ...],
+    fallback: str | None,
+    models: tuple[str, ...],
+) -> None:
+    monkeypatch.setenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/")
+    monkeypatch.setenv("LLM_API_KEY", "gemini-test-key")
+    monkeypatch.setenv("LLM_MODEL", "gemini-3.1-flash-lite")
+    if fallback is None:
+        monkeypatch.delenv("LLM_FALLBACK_MODEL", raising=False)
+    else:
+        monkeypatch.setenv("LLM_FALLBACK_MODEL", fallback)
+    monkeypatch.setattr("app.rag.sleep", lambda _seconds: None)
+    request, roadmap = sample_roadmap
+    paths: list[str] = []
+
+    def generate(http_request: httpx.Request) -> httpx.Response:
+        paths.append(http_request.url.path)
+        status = statuses[len(paths) - 1]
+        if status != 200:
+            return httpx.Response(status, json={"error": {"status": "UNAVAILABLE" if status == 503 else "INVALID_ARGUMENT"}})
+        return httpx.Response(200, json={
+            "candidates": [{"content": {"parts": [{"text": json.dumps(roadmap)}]}}],
+        })
+
+    client = httpx.Client
+    monkeypatch.setattr("app.rag.httpx.Client", lambda **_: client(transport=httpx.MockTransport(generate)))
+
+    if statuses[-1] == 200:
+        result = generate_roadmap(request)
+        assert result.model == models[-1]
+        assert result.roadmap.title == roadmap["title"]
+    else:
+        with pytest.raises(ProviderResponseError, match=rf"^LLM provider returned HTTP {statuses[-1]}$"):
+            generate_roadmap(request)
+
+    assert paths == [f"/v1beta/models/{model}:generateContent" for model in models]
 
 
 @pytest.mark.parametrize(("body", "status", "reason", "family"), [

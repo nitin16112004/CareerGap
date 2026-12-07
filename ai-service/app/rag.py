@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from time import monotonic, sleep
 from typing import Any
 from urllib.parse import quote
 
@@ -276,8 +277,6 @@ def generate_roadmap(request: RoadmapGenerationRequest) -> RoadmapGenerationResp
     native_gemini = base_url == GEMINI_DEVELOPER_API_BASE_URL
 
     if native_gemini:
-        model_id = quote(model.removeprefix("models/"), safe="")
-        endpoint = f"{base_url}/models/{model_id}:generateContent"
         headers = {"x-goog-api-key": api_key}
         request_body: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -297,9 +296,30 @@ def generate_roadmap(request: RoadmapGenerationRequest) -> RoadmapGenerationResp
             "response_format": {"type": "json_object"},
         }
 
+    timeout = _provider_timeout()
     try:
-        with httpx.Client(timeout=_provider_timeout()) as client:
-            response = client.post(endpoint, headers=headers, json=request_body)
+        with httpx.Client(timeout=timeout) as client:
+            if native_gemini:
+                deadline = monotonic() + timeout
+                fallback_model = os.getenv("LLM_FALLBACK_MODEL", "").strip() or model
+                attempts = ((0, model), (1, model), (2, fallback_model))
+                for attempt, (delay, attempt_model) in enumerate(attempts, start=1):
+                    if delay:
+                        if deadline - monotonic() < delay + 1:
+                            break
+                        sleep(delay)
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise ProviderTimeoutError("AI roadmap provider timed out. Please try again.")
+                    model = attempt_model
+                    model_id = quote(model.removeprefix("models/"), safe="")
+                    endpoint = f"{base_url}/models/{model_id}:generateContent"
+                    response = client.post(endpoint, headers=headers, json=request_body, timeout=remaining)
+                    if response.status_code != 503:
+                        break
+                    logger.info("Gemini roadmap provider unavailable attempt=%d", attempt)
+            else:
+                response = client.post(endpoint, headers=headers, json=request_body)
     except httpx.TimeoutException as error:
         raise ProviderTimeoutError("AI roadmap provider timed out. Please try again.") from error
     except httpx.RequestError as error:
