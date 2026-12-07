@@ -47,18 +47,18 @@ services:
         value: "false"
 
   - type: web
-    name: careerguid-ai
+    name: careerguid-ai-oregon
     runtime: docker
     plan: free
     autoDeployTrigger: checksPass
-    region: singapore
+    region: oregon
     dockerContext: ./ai-service
     dockerfilePath: ./ai-service/Dockerfile
     healthCheckPath: /health
     envVars:
       - fromGroup: careerguid-ai-service-auth
       - key: LLM_BASE_URL
-        value: https://generativelanguage.googleapis.com/v1beta/openai
+        value: https://generativelanguage.googleapis.com/v1beta
       - key: EMBEDDING_BASE_URL
         value: https://generativelanguage.googleapis.com/v1beta
       - key: AI_PROVIDER_TIMEOUT_SECONDS
