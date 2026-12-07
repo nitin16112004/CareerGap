@@ -7,4 +7,4 @@ COPY app ./app
 
 ENV AI_SERVICE_PORT=8000
 EXPOSE 8000
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port \"${PORT:-${AI_SERVICE_PORT:-8000}}\" --no-access-log"]
+CMD ["sh", "-c", "if [ \"$AI_PROVIDER_SMOKE_TEST\" = true ]; then python -m app.provider_smoke & fi; exec uvicorn app.main:app --host 0.0.0.0 --port \"${PORT:-${AI_SERVICE_PORT:-8000}}\" --no-access-log"]
