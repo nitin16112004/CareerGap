@@ -112,6 +112,48 @@ def test_openai_compatible_embedding_request(monkeypatch: pytest.MonkeyPatch) ->
     assert result.model == "provider-embedding"
 
 
+def test_native_gemini_roadmap_preserves_structured_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/")
+    monkeypatch.setenv("LLM_API_KEY", "gemini-test-key")
+    monkeypatch.setenv("LLM_MODEL", "models/gemini-3.5-flash-lite")
+    request = RoadmapGenerationRequest(
+        target_role="Frontend Developer",
+        missing_skills=["TypeScript"],
+        duration_weeks=1,
+        documents=[RagDocument(id="fixture", title="Practice", category="lesson", content="Write a typed function.")],
+    )
+    roadmap = {
+        "title": "Frontend Roadmap", "description": "Practice TypeScript.", "duration_weeks": 1,
+        "weeks": [{
+            "week_number": 1, "title": "Typed functions", "description": "Study function types.",
+            "tasks": [{"title": "Write a typed function", "description": "Annotate parameters and return values.",
+                       "resource_document_ids": ["fixture"]}],
+        }],
+    }
+
+    def generate(http_request: httpx.Request) -> httpx.Response:
+        assert http_request.url.path == "/v1beta/models/gemini-3.5-flash-lite:generateContent"
+        assert http_request.headers["x-goog-api-key"] == "gemini-test-key"
+        assert "authorization" not in http_request.headers
+        body = json.loads(http_request.content)
+        assert body["generationConfig"]["responseMimeType"] == "application/json"
+        assert "fixture" in body["systemInstruction"]["parts"][0]["text"]
+        assert json.loads(body["contents"][0]["parts"][0]["text"])["target_role"] == request.target_role
+        content = json.dumps(roadmap)
+        return httpx.Response(200, json={
+            "modelVersion": "gemini-native",
+            "candidates": [{"content": {"parts": [
+                {"thought": True, "text": "internal reasoning"}, {"text": content[:20]}, {"text": content[20:]},
+            ]}}],
+        })
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(generate))
+    monkeypatch.setattr("app.rag.httpx.Client", lambda **_: mock_client)
+    result = generate_roadmap(request)
+    assert result.model == "gemini-native"
+    assert result.roadmap.weeks[0].tasks[0].resource_document_ids == ["fixture"]
+
+
 @pytest.mark.parametrize(("body", "status", "reason", "family"), [
     ({"error": {
         "status": "INVALID_ARGUMENT",

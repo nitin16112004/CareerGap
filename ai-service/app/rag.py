@@ -271,37 +271,59 @@ def generate_roadmap(request: RoadmapGenerationRequest) -> RoadmapGenerationResp
     model = _required_env("LLM_MODEL")
     base_url = _provider_base_url("LLM_BASE_URL")
     document_ids = {document.id for document in request.documents}
+    system_prompt = _roadmap_system_prompt(document_ids)
+    user_prompt = _roadmap_user_prompt(request)
+    native_gemini = base_url == GEMINI_DEVELOPER_API_BASE_URL
 
-    request_body: dict[str, Any] = {
-        "model": model,
-        "temperature": 0.2,
-        "messages": [
-            {"role": "system", "content": _roadmap_system_prompt(document_ids)},
-            {"role": "user", "content": _roadmap_user_prompt(request)},
-        ],
-        "response_format": {"type": "json_object"},
-    }
+    if native_gemini:
+        model_id = quote(model.removeprefix("models/"), safe="")
+        endpoint = f"{base_url}/models/{model_id}:generateContent"
+        headers = {"x-goog-api-key": api_key}
+        request_body: dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json"},
+        }
+    else:
+        endpoint = f"{base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {api_key}"}
+        request_body = {
+            "model": model,
+            "temperature": 0.2,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "response_format": {"type": "json_object"},
+        }
 
     try:
         with httpx.Client(timeout=_provider_timeout()) as client:
-            response = client.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json=request_body,
-            )
+            response = client.post(endpoint, headers=headers, json=request_body)
     except httpx.TimeoutException as error:
         raise ProviderTimeoutError("AI roadmap provider timed out. Please try again.") from error
     except httpx.RequestError as error:
         raise ProviderResponseError("AI roadmap provider could not be reached. Please try again.") from error
 
     if response.status_code >= 400:
+        if native_gemini:
+            status, reason, family = _gemini_error_summary(response)
+            logger.warning(
+                "Gemini roadmap request failed http_status=%d provider_status=%s provider_reason=%s message_family=%s",
+                response.status_code, status, reason, family,
+            )
         raise ProviderResponseError(f"LLM provider returned HTTP {response.status_code}")
 
     try:
         payload = response.json()
-        content = payload["choices"][0]["message"]["content"]
+        if native_gemini:
+            parts = payload["candidates"][0]["content"]["parts"]
+            content = "".join(part["text"] for part in parts if "text" in part and not part.get("thought"))
+            response_model = str(payload.get("modelVersion") or model)
+        else:
+            content = payload["choices"][0]["message"]["content"]
+            response_model = str(payload.get("model") or model)
         parsed = json.loads(content)
-        response_model = str(payload.get("model") or model)
     except (ValueError, KeyError, IndexError, TypeError, json.JSONDecodeError) as error:
         raise ProviderResponseError("LLM provider returned invalid roadmap JSON") from error
 
